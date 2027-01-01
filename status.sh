@@ -19,6 +19,74 @@ print_kv() {
     printf '%-14s %s\n' "$1:" "$2"
 }
 
+is_number() {
+    case "$1" in
+        '') return 1 ;;
+        -*) n=${1#-} ;;
+        *) n=$1 ;;
+    esac
+    case "$n" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    return 0
+}
+
+print_temp() {
+    label=$1
+    raw=$2
+    if ! is_number "$raw"; then
+        printf '%s: %s\n' "$label" "$raw"
+        return 0
+    fi
+    if [ "$raw" -ge 1000 ] 2>/dev/null; then
+        temp_c=$((raw / 1000))
+        temp_frac=$(((raw % 1000) / 100))
+        printf '%s: %s.%s °C\n' "$label" "$temp_c" "$temp_frac"
+    elif [ "$raw" -le -1000 ] 2>/dev/null; then
+        temp_c=$((-raw / 1000))
+        temp_frac=$(((-raw % 1000) / 100))
+        printf '%s: -%s.%s °C\n' "$label" "$temp_c" "$temp_frac"
+    else
+        printf '%s: %s °C\n' "$label" "$raw"
+    fi
+}
+
+read_file() {
+    # Безопасное чтение однострочного sysfs-файла (POSIX-октальные \015\012).
+    cat "$1" 2>/dev/null | tr -d '\015\012' || true
+}
+
+if [ "$(id -u)" -eq 0 ]; then
+    is_root=1
+else
+    is_root=0
+fi
+
+sudo_status_failed=0
+
+# Статус runit-сервиса без предупреждений supervise/ok при запуске не от root.
+sv_status_line() {
+    name=$1
+    out=''
+    if [ "$is_root" -eq 1 ]; then
+        out=$(sv status "$name" 2>/dev/null || true)
+    elif have_cmd sudo; then
+        out=$(sudo -n sv status "$name" 2>/dev/null || true)
+        if [ -z "$out" ]; then
+            sudo_status_failed=1
+        fi
+    else
+        sudo_status_failed=1
+    fi
+    if [ -n "$out" ]; then
+        printf '%s\n' "$out"
+    elif [ "$is_root" -eq 1 ]; then
+        printf '%s: (нет статуса)\n' "$name"
+    else
+        printf '%s\n' "$name"
+    fi
+}
+
 section "Система"
 print_kv "Хост" "$(hostname 2>/dev/null || echo 'unknown')"
 print_kv "Время" "$(date 2>/dev/null || echo 'unknown')"
@@ -35,9 +103,9 @@ fi
 section "chronyd"
 if have_cmd sv; then
     if [ -d /etc/sv/chronyd ]; then
-        sv status chronyd 2>&1 || true
+        sv_status_line chronyd
     elif [ -d /etc/sv/chrony ]; then
-        sv status chrony 2>&1 || true
+        sv_status_line chrony
     else
         echo "Сервис chronyd/chrony не найден в /etc/sv/"
     fi
@@ -77,44 +145,57 @@ section "Температура CPU"
 found_temp=0
 if [ -d /sys/class/thermal ]; then
     for zone in /sys/class/thermal/thermal_zone*; do
-        [ -e "$zone/temp" ] || continue
-        found_temp=1
-        temp_raw=$(cat "$zone/temp" 2>/dev/null || true)
-        type_name=$(cat "$zone/type" 2>/dev/null || basename "$zone")
+        [ -r "$zone/temp" ] || continue
+        temp_raw=$(read_file "$zone/temp")
         [ -n "$temp_raw" ] || continue
-        case "$temp_raw" in
-            *[!0-9-]*|'')
-                printf '%s: %s\n' "$type_name" "$temp_raw"
-                ;;
-            *)
-                if [ "$temp_raw" -gt 1000 ] 2>/dev/null; then
-                    temp_c=$((temp_raw / 1000))
-                    temp_frac=$(((temp_raw % 1000) / 100))
-                    printf '%s: %s.%s C\n' "$type_name" "$temp_c" "$temp_frac"
-                else
-                    printf '%s: %s C\n' "$type_name" "$temp_raw"
-                fi
-                ;;
-        esac
+        found_temp=1
+        type_name=$(read_file "$zone/type")
+        [ -n "$type_name" ] || type_name=$(basename "$zone")
+        print_temp "$type_name" "$temp_raw"
+    done
+fi
+# Fallback: датчики hwmon, если /sys/class/thermal не дал показаний.
+if [ "$found_temp" -eq 0 ] && [ -d /sys/class/hwmon ]; then
+    for hwmon in /sys/class/hwmon/hwmon*; do
+        [ -d "$hwmon" ] || continue
+        chip_name=$(read_file "$hwmon/name")
+        [ -n "$chip_name" ] || chip_name=$(basename "$hwmon")
+        for input in "$hwmon"/temp*_input; do
+            [ -r "$input" ] || continue
+            temp_raw=$(read_file "$input")
+            [ -n "$temp_raw" ] || continue
+            found_temp=1
+            base=${input%.input}
+            label=$(read_file "${base}_label")
+            sensor=${base##*/}
+            if [ -n "$label" ]; then
+                print_temp "${chip_name}: ${label}" "$temp_raw"
+            else
+                print_temp "${chip_name}: ${sensor}" "$temp_raw"
+            fi
+        done
     done
 fi
 if [ "$found_temp" -eq 0 ]; then
-    echo "Температурные датчики в /sys/class/thermal не найдены"
+    echo "Температурные датчики не найдены (/sys/class/thermal, /sys/class/hwmon)"
 fi
 
 section "Сервисы runit (autostart)"
 runit_dir="/etc/runit/runsvdir/default"
 if [ -d "$runit_dir" ]; then
-    # Сначала попробуем показать статус через sv, если доступен
     if have_cmd sv; then
         for svc in "$runit_dir"/*; do
             [ -e "$svc" ] || continue
             name=$(basename "$svc")
-            sv status "$name" 2>/dev/null || echo "$name: (нет статуса)"
+            sv_status_line "$name"
         done
     else
         ls -1 "$runit_dir" 2>/dev/null || echo "Не удалось прочитать каталог"
     fi
 else
     echo "Каталог $runit_dir не найден"
+fi
+
+if [ "$is_root" -eq 0 ] && [ "$sudo_status_failed" -eq 1 ]; then
+    printf '\nПодсказка: для полного статуса сервисов запустите через sudo ./status.sh\n'
 fi

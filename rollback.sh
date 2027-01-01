@@ -10,6 +10,7 @@ export PATH
 
 CKPT_ROOT=/var/backups/antix-checkpoints
 LATEST="$CKPT_ROOT/LATEST"
+GRUB_DEFAULT=/etc/default/grub
 
 die() {
     printf 'ОШИБКА: %s\n' "$*" >&2
@@ -31,6 +32,8 @@ fi
 
 printf 'Откат из контрольной точки: %s\n' "$ckpt"
 
+grub_touched=0
+
 while read -r status path rest; do
     case "$status" in
         ''|'#'*) continue ;;
@@ -40,6 +43,9 @@ while read -r status path rest; do
         /*) ;;
         *) die "некорректный путь в files.list: $path" ;;
     esac
+    if [ "$path" = "$GRUB_DEFAULT" ]; then
+        grub_touched=1
+    fi
     rel=${path#/}
     case "$status" in
         saved)
@@ -58,5 +64,10 @@ while read -r status path rest; do
             ;;
     esac
 done < "$ckpt/files.list"
+
+if [ "$grub_touched" -eq 1 ]; then
+    printf 'Обнаружен %s, выполняю update-grub...\n' "$GRUB_DEFAULT"
+    update-grub || die "update-grub завершился с ошибкой после отката"
+fi
 
 printf 'Откат завершён.\n'
